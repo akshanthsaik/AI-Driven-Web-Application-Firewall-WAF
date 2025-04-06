@@ -6,18 +6,24 @@ import os
 
 app = Flask(__name__)
 
-# Get absolute paths for files
+# This gives the full path to the file you're currently in (likely /WAF/waf_scripts/your_file.py)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE_DIR, 'waf.db')
-LOGS_DIR = os.path.join(os.path.dirname(BASE_DIR), 'logs')
+
+# Go up one level to get to the project root (i.e., /WAF)
+ROOT_DIR = os.path.dirname(BASE_DIR)
+
+# Now build absolute paths to the other folders and files
+BACKEND_DIR = os.path.join(ROOT_DIR, 'Backend')
+DB_PATH = os.path.join(BACKEND_DIR, 'waf.db')               # /WAF/Backend/waf.db
+LOGS_DIR = os.path.join(ROOT_DIR, 'logs')                   # /WAF/logs
 
 # Route for Backend Status
-@app.route('/status')
+@app.route('/')
 def status():
     return render_template('index.html')
 
 # Dashboard Route
-@app.route('/')
+@app.route('/dashboard')
 def dashboard():
     try:
         # Create a fresh connection to the database for each request
@@ -25,6 +31,7 @@ def dashboard():
         conn.row_factory = sqlite3.Row
 
         # Fetch recent attack logs dynamically from the database
+
         attacks = pd.read_sql('SELECT * FROM attacks ORDER BY timestamp DESC LIMIT 50', conn)
 
         # Get daily stats for the last 30 days
