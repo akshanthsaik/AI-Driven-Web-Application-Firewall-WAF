@@ -36,9 +36,8 @@ wheels/
 *.swp
 *.swo
 *~
-#data and models
-data/*
-!data/data_loader.py
+# Data, models and runtime output (never commit these)
+data/
 models/
 logs/
 # Logs and databases

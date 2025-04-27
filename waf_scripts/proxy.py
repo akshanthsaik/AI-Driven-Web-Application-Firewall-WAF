@@ -1,216 +1,175 @@
-from http.server import BaseHTTPRequestHandler, HTTPServer
-import requests
-import joblib
-import sqlite3
-from urllib.parse import urlparse, unquote
-import pandas as pd
+"""Reverse proxy that scores every request with the trained model and blocks attacks.
+
+    client -> WAF (this, :8080) -> upstream app (Backend/backend.py, :8000)
+"""
+
 import logging
-import os
-import datetime
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__)).replace('\\', '/')
-ROOT_DIR = os.path.dirname(BASE_DIR).replace('\\', '/')    
-BACKEND_DIR = os.path.join(ROOT_DIR, 'Backend').replace('\\', '/')
-DB_PATH = os.path.join(BACKEND_DIR, 'waf.db').replace('\\', '/')
-MODEL_PATH = os.path.join(ROOT_DIR, 'models', 'waf_model.pkl').replace('\\', '/')
-LOGS_DIR = os.path.join(ROOT_DIR, 'logs').replace('\\', '/')
+import joblib
+import pandas as pd
+import requests
 
-os.makedirs(LOGS_DIR, exist_ok=True)
+from waf_scripts import config
+from waf_scripts.database import init_db, log_attack
+from waf_scripts.features import FEATURE_NAMES, detect_attack_type, extract_features
 
+config.LOGS_DIR.mkdir(parents=True, exist_ok=True)
 logging.basicConfig(
-    level=logging.DEBUG,
+    level=logging.INFO,
     format="%(asctime)s - %(levelname)s - %(message)s",
     handlers=[
-        logging.FileHandler(os.path.join(LOGS_DIR, "access.log"), encoding='utf-8'),
-        logging.StreamHandler()
-    ]
+        logging.FileHandler(config.ACCESS_LOG, encoding="utf-8"),
+        logging.StreamHandler(),
+    ],
 )
+log = logging.getLogger("waf")
 
-attack_logger = logging.getLogger("attack")
-attack_logger.setLevel(logging.WARNING)
-attack_handler = logging.FileHandler(os.path.join(LOGS_DIR, "attack.log"), encoding='utf-8')
-attack_handler.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s - %(message)s"))
-attack_logger.addHandler(attack_handler)
-attack_logger.propagate = False
+attack_log = logging.getLogger("waf.attack")
+attack_log.propagate = False
+_attack_handler = logging.FileHandler(config.ATTACK_LOG, encoding="utf-8")
+_attack_handler.setFormatter(logging.Formatter("%(asctime)s - %(message)s"))
+attack_log.addHandler(_attack_handler)
 
-print(f"Using database at: {DB_PATH}")
-print(f"Using model at: {MODEL_PATH}")
-print(f"Logging to: {LOGS_DIR}")
+# Headers that describe a single hop and must not be forwarded (RFC 9110 §7.6.1),
+# plus ones `requests` invalidates by transparently decoding/re-framing the body.
+HOP_BY_HOP = {
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te",
+    "trailer", "transfer-encoding", "upgrade", "host", "content-length", "content-encoding",
+}
 
-def init_database():
-    try:
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
+MODEL = None
+SESSION = requests.Session()
 
-        # # Test startup write
-        # conn.execute("INSERT INTO attacks (ip, request, attack_type, confid) VALUES ('127.0.0.1', 'STARTUP TEST', 'Startup', 1.0)")
-        # conn.commit()
-        # logging.info("Database write test successful")
 
-        # Check schema
-        cursor.execute("PRAGMA table_info(attacks)")
-        columns = [col[1] for col in cursor.fetchall()]
-        required = ['ip', 'request', 'attack_type', 'timestamp', 'confid']
-        missing = [col for col in required if col not in columns]
-        if missing:
-            raise Exception(f"Missing columns in DB: {missing}")
-    except Exception as e:
-        logging.critical(f"Database connection failed: {e}", exc_info=True)
-        os._exit(1)
+def load_model():
+    if not config.MODEL_PATH.exists():
+        sys.exit(f"No model at {config.MODEL_PATH} - run `python -m waf_scripts.train_model` first.")
+    model = joblib.load(config.MODEL_PATH)
+    trained_on = list(getattr(model, "feature_names_in_", []))
+    if trained_on != FEATURE_NAMES:
+        sys.exit("Model was trained on different features - retrain it (data_loader, then train_model).")
+    return model
 
-init_database()
 
 class WAFHandler(BaseHTTPRequestHandler):
-    model = None
+    server_version = "AI-WAF/1.0"
 
-    @classmethod
-    def load_model(cls):
-        if cls.model is None:
-            try:
-                cls.model = joblib.load(MODEL_PATH)
-                logging.info("Model loaded successfully")
-            except Exception as e:
-                logging.error(f"Error loading model: {e}", exc_info=True)
-                cls.model = None
-        return cls.model
+    def log_message(self, fmt, *args):  # route http.server's own logging through ours
+        log.debug("%s - %s", self.client_address[0], fmt % args)
 
-    def log_attack_to_db(self, ip, request, attack_type, confidence):
-        try:
-            timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            with sqlite3.connect(DB_PATH) as conn:
-                conn.execute('''
-                    INSERT INTO attacks (ip, request, attack_type, timestamp, confid)
-                    VALUES (?, ?, ?, ?, ?)
-                ''', (ip, request, attack_type, timestamp, confidence))
-                conn.commit()
-
-            msg = f"Attack detected: IP={ip}, Request={request}, Type={attack_type}, Confidence={confidence:.2f}"
-            attack_logger.warning(msg)
-            logging.info(f"Logged attack: {msg}")
-            return True
-        except Exception as e:
-            logging.error(f"Database error: {e}", exc_info=True)
-            return False
-
-    def extract_features(self, path, headers):
-        payload = urlparse(unquote(path)).query
-        for header in ['User-Agent', 'Cookie', 'Referer']:
-            payload += headers.get(header, '')
-
-        features = {
-            'length': len(payload),
-            'num_semicolons': payload.count(';'),
-            'has_sql_keywords': int(any(kw in payload.upper() for kw in ['SELECT', 'UNION', 'DROP', '1=1', "' OR '", '" OR "', '--'])),
-            'num_special_chars': sum(c in "!@#$%^&*()+={}[]|\\:;\"'<>,?/" for c in payload),
-            'has_http_methods': int(any(method in payload.upper() for method in ['GET', 'POST', 'PUT', 'DELETE']))
-        }
-
-        logging.debug(f"Extracted features: {features}")
-        return features
-
+    # Every method goes through the same inspection pipeline.
     def do_GET(self):
-        client_ip = self.client_address[0]
-        logging.info(f"Incoming request from {client_ip}: {self.path}")
+        self.handle_request()
 
-        whitelist = ["/safe-path?param=value", "/another-safe-test?example=1"]
-        if self.path.startswith("/verify"):
-            requested_path = self.path.split("path=")[-1]
-            self.send_response(200 if requested_path in whitelist else 403)
-            self.end_headers()
-            self.wfile.write(b"allowed" if requested_path in whitelist else b"denied")
+    do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = do_GET
+
+    def read_body(self) -> bytes:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > config.MAX_BODY_BYTES:
+            raise ValueError("body too large")
+        return self.rfile.read(length) if length else b""
+
+    def handle_request(self):
+        ip = self.client_address[0]
+        try:
+            body = self.read_body()
+        except ValueError:
+            self.send_error(413, "Request body too large")
             return
 
-        if self.path in whitelist:
-            logging.info("Request matches whitelist. Forwarding.")
-            self.forward_request()
+        body_text = body.decode("utf-8", errors="replace")
+        path_only = urlsplit(self.path).path
+
+        if path_only in config.ALLOWLIST_PATHS:
+            log.info(f"{ip} {self.command} {self.path} -> allowlisted")
+            self.forward(body)
             return
 
-        if not WAFHandler.model:
-            WAFHandler.load_model()
-
         try:
-            features = self.extract_features(self.path, self.headers)
-            features_df = pd.DataFrame([features])
-            logging.debug(f"Features for model: {features_df}")
+            features = pd.DataFrame([extract_features(self.path, body_text)], columns=FEATURE_NAMES)
+            score = float(MODEL.predict_proba(features)[0][1])
+        except Exception:
+            log.exception("Scoring failed; blocking request (fail closed)")
+            self.send_blocked()
+            return
 
-            if WAFHandler.model:
-                prediction_proba = WAFHandler.model.predict_proba(features_df)[0][1]
-                confidence = prediction_proba
-
-                logging.info(f"Prediction Probability: {confidence:.4f}")
-
-            if confidence > 0.5:
-                attack_type = self.detect_attack_type(self.path)
-                if self.log_attack_to_db(client_ip, self.path, attack_type, confidence):
-                    self.send_block_response()
-                    return
-
-                else:
-                    logging.info("Request not flagged as attack (confidence below threshold).")
-            else:
-                logging.warning("Model not loaded. Cannot classify request.")
-
-            self.forward_request()
-
-        except Exception as e:
-            logging.error(f"Error processing request: {e}", exc_info=True)
-            self.send_response(500)
-            self.end_headers()
-            self.wfile.write(b"Internal Server Error")
-
-    def detect_attack_type(self, path):
-        path_upper = path.upper()
-        if any(kw in path_upper for kw in ['SELECT', 'UNION', 'DROP TABLE', 'OR 1=1']):
-            return "SQL Injection"
-        if any(kw in path_upper for kw in ['SCRIPT', '<', 'JAVASCRIPT:', 'ALERT(']):
-            return "XSS"
-        if path.count('=') > 3 or len(path) > 100:
-            return "Parameter Tampering"
-        if "/../" in path or "/.." in path:
-            return "Path Traversal"
-        if path.count('/') > 5:
-            return "Directory Scanning"
-        return "Suspicious Request"
-
-    def forward_request(self):
-        try:
-            response = requests.get(
-                f"http://localhost:8000{self.path}",
-                headers={k: v for k, v in self.headers.items() if k.lower() != 'host'},
-                timeout=10
+        if score >= config.BLOCK_THRESHOLD:
+            attack_type = detect_attack_type(self.path, body_text)
+            request_repr = self.path + (f" [body: {body_text[:500]}]" if body_text else "")
+            attack_log.warning(
+                f"BLOCKED ip={ip} method={self.command} type={attack_type} "
+                f"score={score:.3f} request={request_repr}"
             )
-            self.send_response(response.status_code)
-            for header, value in response.headers.items():
-                if header.lower() not in ('server', 'date', 'content-length'):
-                    self.send_header(header, value)
-            self.end_headers()
-            self.wfile.write(response.content)
-        except requests.RequestException as e:
-            logging.error(f"Upstream error: {e}")
-            self.send_response(502)
-            self.end_headers()
-            self.wfile.write(b"Upstream server error")
+            log.info(f"{ip} {self.command} {self.path} -> BLOCKED ({attack_type}, {score:.3f})")
+            try:
+                log_attack(ip, self.command, request_repr, attack_type, score)
+            except Exception:
+                log.exception("Failed to record attack in database")  # still block
+            self.send_blocked()
+            return
 
-    def send_block_response(self):
-        self.send_response(403)
-        self.send_header('Content-Type', 'text/html')
-        self.end_headers()
+        log.info(f"{ip} {self.command} {self.path} -> allowed ({score:.3f})")
+        self.forward(body)
+
+    def forward(self, body: bytes):
+        headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP_BY_HOP}
+        headers["X-Forwarded-For"] = self.client_address[0]
         try:
-            with open(os.path.join(BACKEND_DIR, "blocked.html"), "rb") as f:
-                self.wfile.write(f.read())
-        except FileNotFoundError:
-            self.wfile.write(b"Blocked by WAF")
+            upstream = SESSION.request(
+                self.command,
+                config.UPSTREAM_URL + self.path,
+                headers=headers,
+                data=body or None,
+                timeout=10,
+                allow_redirects=False,
+            )
+        except requests.RequestException as e:
+            log.error(f"Upstream error: {e}")
+            self.send_error(502, "Upstream server error")
+            return
+
+        content = upstream.content
+        self.send_response(upstream.status_code)
+        for name, value in upstream.headers.items():
+            if name.lower() not in HOP_BY_HOP and name.lower() not in ("server", "date"):
+                self.send_header(name, value)
+        self.send_header("Content-Length", str(len(content)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(content)
+
+    def send_blocked(self):
+        try:
+            page = config.BLOCKED_PAGE.read_bytes()
+        except OSError:
+            page = b"Blocked by WAF"
+        self.send_response(403)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(page)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(page)
+
 
 def run():
-    WAFHandler.load_model()
-    server = HTTPServer(('', 8080), WAFHandler)
-    logging.info("WAF running on port 8080")
+    global MODEL
+    MODEL = load_model()
+    init_db()
+    server = ThreadingHTTPServer((config.WAF_HOST, config.WAF_PORT), WAFHandler)
+    log.info(
+        f"WAF listening on http://{config.WAF_HOST}:{config.WAF_PORT} -> {config.UPSTREAM_URL} "
+        f"(threshold {config.BLOCK_THRESHOLD})"
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        logging.info("Shutting down WAF")
+        log.info("Shutting down WAF")
     finally:
         server.server_close()
+
 
 if __name__ == "__main__":
     run()

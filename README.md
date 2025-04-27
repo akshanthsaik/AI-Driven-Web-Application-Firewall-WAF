@@ -1,173 +1,133 @@
 # AI-Driven Web Application Firewall (WAF)
 
-AI WAF is a project that implements an AI-powered Web Application Firewall that combines machine learning (Random Forest)to protect web applications from advanced threats such as SQL injection, XSS, and other injection attacks. The system features a robust training pipeline, real-time proxy filtering, and a modern dashboard for monitoring and analytics.
+A machine-learning Web Application Firewall. A reverse proxy scores every HTTP request with a Random Forest
+classifier trained on the [CSIC 2010 HTTP dataset](https://www.kaggle.com/datasets/ispangler/csic-2010-web-application-attacks),
+blocks the ones it flags, labels them (SQL injection, XSS, path traversal, command injection) and records
+them for a live Flask dashboard.
 
----
+![Architecture](docs/Architecture.png)
+
+```
+client ──► WAF proxy :8080 ──(allowed)──► demo backend :8000
+               │
+               └─(blocked)──► 403 page + SQLite + logs/attack.log ──► dashboard :5000
+```
 
 ## Features
 
+- **One feature extractor for training and serving.** `waf_scripts/features.py` turns a request
+  (path + query + body) into 16 numeric features. The data loader and the proxy both call it, so the
+  model sees identically computed inputs in both places.
+- **Inspects every method and the body.** GET, POST, PUT, PATCH, DELETE, HEAD and OPTIONS, including
+  request bodies up to 1 MB.
+- **Training pipeline.** Bayesian hyperparameter search (scikit-optimize), SMOTE applied to the
+  training split only, a held-out test set, a precision-recall curve and a SHAP feature-importance plot.
+- **Fails closed.** If scoring a request errors, the request is blocked. The proxy refuses to start
+  without a model, or with a model trained on a different feature set.
+- **Dashboard.** Blocked counts (last 24h and all time), a 30-day trend, breakdowns by attack type
+  and source IP, recent requests and the raw attack log. It refreshes every 10 seconds. Logged
+  payloads are rendered as text, so a stored XSS payload can't run in the dashboard.
 
-- **Advanced Model Training:** Uses Random Forest classification with Bayesian hyperparameter optimization and SMOTE for handling class imbalance
-- **Feature Engineering:** Extracts meaningful features from HTTP requests including payload length, special character counts, and keyword detection
-- **Explainability:** SHAP-based feature importance visualization for understanding model decisions
-- **Real-Time Proxy:** HTTP proxy that blocks malicious requests before they reach the backend
-- **Attack Classification:** Detects and categorizes SQL Injection, XSS, Path Traversal, Parameter Tampering, and Directory Scanning
-- **Dashboard:** Flask-based dashboard for real-time attack monitoring and analytics
-- **Extensive Logging:** All components log key events for traceability and debugging
+## Results
 
----
+On a held-out 20% test split of CSIC 2010 (12,213 requests):
 
-## Technical Architecture
+| Metric   | Value  |
+|----------|--------|
+| Accuracy | 0.9668 |
+| ROC-AUC  | 0.9897 |
+| F1       | 0.9592 |
 
-![Architecture](docs/Architecture.png)
-The WAF operates as a reverse proxy that:
+`models/metrics.json` is rewritten every time you train.
 
-1. **Intercepts HTTP requests** before they reach your application server
-2. **Extracts key features** from the request URL, parameters, and headers
-3. **Classifies the request** using a pre-trained Random Forest model
-4. **Blocks malicious requests** with confidence scores above 0.5
-5. **Logs attack details** to SQLite database for monitoring and analysis
-6. **Forwards legitimate requests** to the protected application
-
-The machine learning pipeline uses:
-
-- **Random Forest classifier** for high accuracy and resistance to overfitting
-- **SMOTE** to address class imbalance in attack vs. normal request data
-- **Bayesian optimization** to find optimal hyperparameters
-- **SHAP values** to explain model decisions and identify important features
-
----
-
-## 📁 Project Structure
+## Project structure
 
 ```
-.
 ├── Backend/
-│   ├── allowed.html
-│   ├── backend.py
-│   ├── blocked.html
-│   └── database.py
+│   ├── backend.py          # demo app the WAF protects (:8000)
+│   ├── allowed.html        # page the demo app serves
+│   └── blocked.html        # 403 page the WAF serves
 ├── Dashboard/
-│   ├── app.py
+│   ├── app.py              # Flask dashboard (:5000)
 │   └── templates/
-│       ├── dashboard.html
-│       └── index.html
-├── data/
-│   ├── data_loader.py
-│   ├── processed/
-│   └── raw/
 ├── waf_scripts/
-│   ├── proxy.py        # HTTP proxy with ML-based filtering
-│   └── train_model.py  # ML pipeline for model training
-├── .gitignore
-└── requirements.txt
+│   ├── config.py           # paths, ports, threshold (env-var overridable)
+│   ├── features.py         # shared feature extraction + attack-type labelling
+│   ├── data_loader.py      # raw CSIC CSV -> data/processed/*.csv
+│   ├── train_model.py      # trains and saves models/waf_model.pkl
+│   ├── database.py         # SQLite schema and writes
+│   └── proxy.py            # the WAF reverse proxy (:8080)
+├── tests/
+├── data/                   # git-ignored: raw/, processed/, waf.db
+├── models/                 # git-ignored: model, plots, metrics
+└── logs/                   # git-ignored: access.log, attack.log
 ```
 
-- **Backend/**: Core backend logic, database interactions, and HTML templates for allowed/blocked pages
-- **Dashboard/**: Flask-based dashboard web app for attack monitoring and visualization
-- **data/**: Data loader script and folders for raw/processed request data (data files are git-ignored)
-- **waf_scripts/**:
-  - **proxy.py**: Implements the HTTP proxy with ML-based and rule-based filtering
-  - **train_model.py**: ML pipeline for feature engineering, model training, and evaluation
-- **models/**, **logs/**: Model storage and logging directories (git-ignored)
-- **requirements.txt**: Python dependencies
+## Setup
 
----
-
-## Key Components
-
-### Proxy Server (waf_scripts/proxy.py)
-
-The proxy server:
-
-- Intercepts HTTP requests on port 8080
-- Extracts features such as:
-  - Request length
-  - Number of semicolons
-  - Presence of SQL keywords
-  - Count of special characters
-  - Presence of HTTP methods in the payload
-- Predicts attack probability using the Random Forest model
-- Classifies attack types (SQL Injection, XSS, etc.)
-- Blocks malicious requests and serves a warning page
-- Logs attacks to a SQLite database
-
-### Model Training (waf_scripts/train_model.py)
-
-The training pipeline:
-
-- Processes raw HTTP request data
-- Performs feature engineering and extraction
-- Applies SMOTE to balance attack/normal classes
-- Uses Bayesian optimization for hyperparameter tuning
-- Trains the Random Forest classifier
-- Evaluates model performance
-- Generates SHAP visualizations for model explainability
-- Saves the trained model for use by the proxy
-
----
-
-## Setup Instructions
-
-### 1. **Clone the Repository**
+Requires Python 3.11+.
 
 ```bash
-git clone https://github.com/akshanthsaik/WAF.git
-cd WAF
-```
-
-### 2. **Create and Activate a Virtual Environment**
-
-```bash
-python -m venv venv
-# On Windows:
-venv\Scripts\activate
-# On macOS/Linux:
-source venv/bin/activate
-```
-
-### 3. **Install Dependencies**
-
-```bash
+git clone https://github.com/akshanthsaik/AI-Driven-Web-Application-Firewall-WAF.git
+cd AI-Driven-Web-Application-Firewall-WAF
+python -m venv .venv
+# Windows: .venv\Scripts\activate    macOS/Linux: source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### 4. **Run the Application**
+### 1. Get the data and train
 
-- **Backend**:
-  ```bash
-  python Backend/backend.py
-  ```
-- **Dashboard**:
-  ```bash
-  python Dashboard/app.py
-  ```
-- **Model Training**:
-  ```bash
-  python waf_scripts/train_model.py
-  ```
-- **Proxy Server**:
-  ```bash
-  python waf_scripts/proxy.py
-  ```
+Download the CSIC 2010 CSV and save it as `data/raw/csic_database.csv`. Then:
 
-> **Note:**  
-> Data files and trained models are not tracked in Git. Place your data in the appropriate `data/raw/` or `data/processed/` folders as needed. The proxy expects a trained model at `models/waf_model.pkl`.
+```bash
+python -m waf_scripts.data_loader     # writes data/processed/
+python -m waf_scripts.train_model     # writes models/ (use --n-iter 10 for a quicker run)
+```
 
----
+### 2. Run it (three terminals, from the repo root)
+
+```bash
+python Backend/backend.py             # demo app on :8000
+python -m waf_scripts.proxy           # WAF on :8080
+python -m Dashboard.app               # dashboard on http://127.0.0.1:5000/dashboard
+```
+
+Run everything from the repo root with `python -m` as shown above, so the `waf_scripts` imports resolve.
+
+### 3. Try it
+
+```bash
+curl -i "http://127.0.0.1:8080/tienda1/index.jsp"                                    # 200, allowed
+curl -i "http://127.0.0.1:8080/tienda1/publico/anadir.jsp?id=2'%20OR%20'1'='1"       # 403, SQL injection
+curl -i "http://127.0.0.1:8080/search?q=%3Cscript%3Ealert(1)%3C/script%3E"           # 403, XSS
+curl -i -X POST -d "login=admin'--&pwd=x" "http://127.0.0.1:8080/tienda1/publico/autenticar.jsp"  # 403
+```
 
 ## Configuration
 
-The WAF's behaviour can be customized by modifying:
+Set these environment variables before starting the proxy:
 
-- Attack detection thresholds in proxy.py (default: 0.5)
-- SQL keywords and pattern detection in the `detect_attack_type` function
-- Whitelist paths for trusted requests
+| Variable             | Default                 | Meaning                                   |
+|----------------------|-------------------------|-------------------------------------------|
+| `WAF_THRESHOLD`      | `0.5`                   | Block when attack probability ≥ this      |
+| `WAF_UPSTREAM`       | `http://127.0.0.1:8000` | App the WAF forwards allowed traffic to   |
+| `WAF_HOST`/`WAF_PORT`| `127.0.0.1` / `8080`    | Where the WAF listens                     |
+| `WAF_DB_PATH`        | `data/waf.db`           | SQLite file shared with the dashboard     |
+| `WAF_MAX_BODY_BYTES` | `1048576`               | Larger request bodies get a 413           |
 
----
+To let specific paths skip inspection, add them to `ALLOWLIST_PATHS` in `waf_scripts/config.py`.
+To change the detection patterns, edit the regexes in `waf_scripts/features.py`, then rerun the data
+loader and retrain, because the patterns are also model features.
 
-## Notes
+## Tests
 
-- Only `data/data_loader.py` is tracked in git; all other data and model files are ignored for security and size reasons.
-- Update `requirements.txt` if you add new dependencies.
-- For development, use the provided virtual environment setup for consistency.
+```bash
+python -m pytest
+```
+
+## Limitations
+
+The model was trained on a single dataset: CSIC 2010 traffic to one e-commerce app. It learns what
+*that* app's normal traffic looks like, so on a different app it will produce false positives until
+you retrain it on that app's traffic. Treat this as a research and learning project, not a
+production WAF.
